@@ -1,0 +1,5 @@
+.DS_Store
+*.bak
+*.backup*
+config/mods/*/gpui-kit.d.ts
+config/mods/*/jsconfig.json
