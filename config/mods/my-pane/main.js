@@ -47,6 +47,14 @@ function programInk(base, background) {
   };
 }
 
+function isDarkHex(hex) {
+  if (typeof hex !== "string" || !hex.startsWith("#") || hex.length < 7) return false;
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 < 128;
+}
+
 // Keep terminal pane headers crisp even in mixed light-sidebar + dark-terminal themes.
 function terminalHeaderTheme(base) {
   const fg = base.terminal_foreground || base.foreground;
@@ -57,6 +65,7 @@ function terminalHeaderTheme(base) {
     muted: mixHex(bg, fg, 0.72),
     dim: mixHex(bg, fg, 0.54),
     hover: mixHex(bg, fg, 0.14),
+    accent: isDarkHex(bg) ? "#89b4fa" : base.accent,
   };
 }
 
@@ -94,6 +103,41 @@ export default class MyPane extends View {
     const timerDone = new Set(Array.isArray(shared(TIMER_DONE_KEY)) ? shared(TIMER_DONE_KEY) : []);
     const isTimerWait = rawSt === "working" && p.terminal && timerWaiting.has(p.terminal);
     const st = isTimerWait ? (timerDone.has(p.terminal) ? "done" : "timer_waiting") : rawSt;
+    const fromBottom = p.scroll?.from_bottom ?? 0;
+    const scrolledUp = fromBottom > 0;
+    const scrollBottomBtn = p.terminal
+      ? h_flex()
+          .id(`ph-bottom-${pane}`)
+          .flex_none()
+          .h(20)
+          .px(scrolledUp ? 7 : 4)
+          .gap(4)
+          .items_center()
+          .rounded(5)
+          .cursor_pointer()
+          .when(scrolledUp, el =>
+            el
+              .bg(t.accent + "2e")
+              .text_size(11)
+              .font_medium()
+              .text_color(t.accent)
+              .hover(s => s.bg(t.accent + "44")),
+          )
+          .when(!scrolledUp, el =>
+            el
+              .text_color(t.dim)
+              .opacity(this.hovered ? 1 : 0.65)
+              .hover(s => s.bg(t.hover).text_color(t.foreground).opacity(1)),
+          )
+          .tooltip(scrolledUp ? `Scroll to bottom (${fromBottom} lines above)` : "Scroll to bottom")
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            run("terminal.scroll", { terminal: p.terminal, to: "bottom" });
+            run("pane.focus", { pane });
+          })
+          .child(svg("mods/my-pane/arrow-down-to-line.svg").size(13).flex_none())
+          .when(scrolledUp, el => el.child("到底"))
+      : null;
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
@@ -117,6 +161,7 @@ export default class MyPane extends View {
       .when(st === "timer_waiting", el => el.child(div().size(7).flex_none().rounded(4).bg(WAITING_COLOR)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
+      .when(Boolean(scrollBottomBtn), el => el.child(scrollBottomBtn))
       .when(this.hovered, el => el
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
