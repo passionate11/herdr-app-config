@@ -9,9 +9,14 @@ const DOT = { error: "blocked", warning: "working", success: "done", info: "acce
 
 function isAgentAlert(p) {
   if (!p) return false;
-  if (p.action?.name === "pane.focus") return true;
+  const act = p.action?.name;
+  if (act === "pane.focus" || act === "agent.focus") return true;
   const title = String(p.title ?? "").toLowerCase();
-  return title.endsWith(" finished") || title.endsWith(" needs you");
+  return (
+    title.endsWith(" finished") ||
+    title.includes(" has finished") ||
+    title.endsWith(" needs you")
+  );
 }
 
 export default class MyToast extends View {
@@ -26,7 +31,7 @@ export default class MyToast extends View {
     const p = props() ?? {};
     if (isAgentAlert(p)) {
       if (p.overlay) closeOverlay(p.overlay);
-      return div();
+      return div().size(0).opacity(0);
     }
     const t = theme();
     const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
