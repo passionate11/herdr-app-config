@@ -62,7 +62,6 @@ PATCH_FILES=(
   "mods/help/main.js"
   "mods/files/main.js"
   "mods/changes/main.js"
-  "mods/pane/main.js"
   "frame/palette/main.js"
 )
 

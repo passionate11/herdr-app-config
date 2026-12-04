@@ -1133,24 +1133,40 @@ export default class MyAgents extends View {
       ? list.flatMap((a, i) => withKids(a, i, false))
       : groups.flatMap((g, gi) => renderGroup(g, gi));
 
+    const blockedCount = list.filter((a) => a.status === "blocked").length;
+
     return v_flex()
       .size_full()
       .min_h(0)
       .bg(t.chrome)
-      .border_t(1)
-      .border_color(t.border)
       .text_size(13)
       .when(!collapsed, (el) =>
         el.child(
           h_flex()
-            .px(16)
-            .h(41)
-            .pt(14)
-            .pb(5)
+            .px(14)
+            .h(32)
+            .pt(4)
+            .pb(2)
             .flex_none()
             .items_center()
             .justify_between()
-            .child(div().text_size(11.5).font_medium().text_color(t.dim).child("Agents"))
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .text_size(11.5)
+                .font_medium()
+                .text_color(t.dim)
+                .child("Agents")
+                .when(list.length > 0, (el) => el.child(div().opacity(0.8).child(String(list.length))))
+                .when(blockedCount > 0, (el) =>
+                  el.child(
+                    div()
+                      .text_color(t.blocked)
+                      .child(`${blockedCount} ${blockedCount === 1 ? "needs" : "need"} you`),
+                  ),
+                ),
+            )
             .child(
               div()
                 .id("ag-sort")
