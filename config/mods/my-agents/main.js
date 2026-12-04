@@ -23,12 +23,30 @@ import {
   props,
   window,
   layout,
+  checking,
+  home,
+  readTextFile,
+  watchFolder,
 } from "herdr";
 
 const WAITING_COLOR = "#a855f7";
 const WAITING_KEY = "my-agents.waiting";
 const UNREAD_KEY = "my-agents.unread";
 const PINNED_TABS_KEY = "my-agents.pinned_tabs";
+const TIMER_WAITING_KEY = "my-agents.timer_waiting";
+const TIMER_DONE_KEY = "my-agents.timer_done";
+const LIVE_STATE_SUBDIR = "/.gemini/antigravity-cli/live-state";
+
+function isAgyAgent(a) {
+  return a?.app === "antigravity" || a?.program?.key === "antigravity";
+}
+
+function isLiveTimerWaiting(live) {
+  if (!live || typeof live !== "object") return false;
+  const st = String(live.agent_state ?? "").toLowerCase();
+  const mainIdle = st === "" || st === "idle";
+  return mainIdle && !live.confirm_pending && Number(live.task_count ?? 0) > 0 && Number(live.sub_running ?? 0) === 0;
+}
 
 function withAlpha(color, alphaHex) {
   if (typeof color === "string" && color.startsWith("#") && color.length >= 7) {
@@ -170,7 +188,81 @@ export default class MyAgents extends View {
     this.migratingPins = new Set();
     this.lastFocusedPane = null;
     this.unseenDone = new Set();
-    cx.timer.every(30000, (cx) => cx.notify());
+    this.liveStates = new Map();
+    this.prevActiveWorking = new Set();
+    this.timerUnseenDone = new Set();
+    this.lastSharedTimerWaiting = "";
+    this.lastSharedTimerDone = "";
+    this.loadingLive = false;
+    this.liveDir = `${home()}${LIVE_STATE_SUBDIR}`;
+    if (!checking()) {
+      this.refreshLiveStates(cx);
+      this.watchLiveStates(cx);
+      cx.timer.every(15000, (cx) => {
+        this.refreshLiveStates(cx);
+        cx.notify();
+      });
+    }
+  }
+
+  async refreshLiveStates(cx) {
+    if (this.loadingLive) return;
+    this.loadingLive = true;
+    try {
+      const list = agents();
+      const targets = list.filter((a) => isAgyAgent(a) && !a.address.includes("/"));
+      const liveSet = new Set(targets.map((a) => a.address));
+      let changed = false;
+      for (const addr of [...this.liveStates.keys()]) {
+        if (!liveSet.has(addr)) {
+          this.liveStates.delete(addr);
+          changed = true;
+        }
+      }
+      await Promise.all(
+        targets.map(async (a) => {
+          try {
+            const raw = await readTextFile(`${this.liveDir}/${a.address}.json`);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            const prev = this.liveStates.get(a.address);
+            if (
+              !prev ||
+              prev.agent_state !== parsed.agent_state ||
+              prev.task_count !== parsed.task_count ||
+              prev.sub_running !== parsed.sub_running ||
+              prev.confirm_pending !== parsed.confirm_pending ||
+              prev.updated_at !== parsed.updated_at
+            ) {
+              this.liveStates.set(a.address, parsed);
+              changed = true;
+            }
+          } catch {}
+        }),
+      );
+      if (changed) cx.notify();
+    } finally {
+      this.loadingLive = false;
+    }
+  }
+
+  watchLiveStates(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        try {
+          const changedPaths = await watchFolder(this.liveDir);
+          if (!changedPaths || changedPaths.length === 0) break;
+          await this.refreshLiveStates(cx);
+        } catch {
+          break;
+        }
+      }
+    });
+  }
+
+  isTimerWaiting(a) {
+    if (a.status !== "working" || !isAgyAgent(a)) return false;
+    return isLiveTimerWaiting(this.liveStates.get(a.address));
   }
 
   toggleFold(id, cx) {
@@ -182,10 +274,11 @@ export default class MyAgents extends View {
     cx.notify();
   }
 
-  track(list, now) {
+  track(list, now, unreadSet, timerWaitingSet) {
     let dirty = false;
     for (const a of list) {
-      const s = a.status === "done" ? "idle" : a.status;
+      const eff = this.effectiveStatus(a, unreadSet, timerWaitingSet);
+      const s = eff === "done" ? "idle" : eff;
       if (this.changed[a.address]?.s === s) continue;
       this.changed[a.address] = { s, at: now };
       dirty = true;
@@ -220,13 +313,17 @@ export default class MyAgents extends View {
     return this.changed[a.address]?.at ?? 0;
   }
 
-  effectiveStatus(a, unreadSet) {
+  effectiveStatus(a, unreadSet, timerWaitingSet = null) {
+    if (timerWaitingSet?.has(a.address)) {
+      if (this.timerUnseenDone.has(a.address) || unreadSet.has(a.address)) return "done";
+      return "idle";
+    }
     if (a.status === "idle" && unreadSet.has(a.address)) return "done";
     return a.status;
   }
 
-  rank(a, unreadSet) {
-    return RANK[this.effectiveStatus(a, unreadSet)] ?? 0;
+  rank(a, unreadSet, timerWaitingSet = null) {
+    return RANK[this.effectiveStatus(a, unreadSet, timerWaitingSet)] ?? 0;
   }
 
   sortMenu(t) {
@@ -503,14 +600,25 @@ export default class MyAgents extends View {
     const all = terminals();
     this.migratePins(all);
 
+    // Trigger an immediate live-state refresh if a working agy terminal isn't loaded yet
+    if (!checking() && list.some((a) => a.status === "working" && isAgyAgent(a) && !a.address.includes("/") && !this.liveStates.has(a.address))) {
+      this.refreshLiveStates(cx);
+    }
+
+    const timerWaitingSet = new Set();
+    for (const a of list) {
+      if (this.isTimerWaiting(a)) timerWaitingSet.add(a.address);
+    }
+
     const foc = focused();
     const shown = foc?.agent;
     const focusedPane = foc?.pane ?? null;
-    // Clear manual unread only when switching focus into that pane from another pane
+    // Clear manual unread & unseen timer-done when switching focus into that pane
     if (focusedPane && focusedPane !== this.lastFocusedPane) {
       const focusedAgent = list.find((a) => a.pane === focusedPane);
       if (focusedAgent) {
         this.unseenDone.delete(focusedAgent.address);
+        this.timerUnseenDone.delete(focusedAgent.address);
         if (unreadSet.has(focusedAgent.address)) {
           removeFromSharedSet(UNREAD_KEY, focusedAgent.address);
           unreadSet.delete(focusedAgent.address);
@@ -519,12 +627,49 @@ export default class MyAgents extends View {
       this.lastFocusedPane = focusedPane;
     }
 
+    // Track transitions from true working -> idle-with-background-timer:
+    // show green "done" first if unfocused, then turn into auto purple waiting once viewed.
+    for (const a of list) {
+      if (timerWaitingSet.has(a.address)) {
+        if (this.prevActiveWorking.has(a.address) && !a.focused) {
+          this.timerUnseenDone.add(a.address);
+        }
+        if (a.focused) {
+          this.timerUnseenDone.delete(a.address);
+        }
+        this.prevActiveWorking.delete(a.address);
+      } else if (a.status === "working") {
+        this.prevActiveWorking.add(a.address);
+        this.timerUnseenDone.delete(a.address);
+      } else {
+        this.prevActiveWorking.delete(a.address);
+        this.timerUnseenDone.delete(a.address);
+      }
+    }
+
+    // Publish timer-waiting & timer-done sets so my-tabs, my-pane, and Chief stay in sync
+    if (!checking()) {
+      const twArr = [...timerWaitingSet].sort();
+      const twSig = twArr.join(",");
+      if (twSig !== this.lastSharedTimerWaiting) {
+        this.lastSharedTimerWaiting = twSig;
+        setShared(TIMER_WAITING_KEY, twArr);
+      }
+      const tdArr = [...this.timerUnseenDone].filter((addr) => timerWaitingSet.has(addr)).sort();
+      const tdSig = tdArr.join(",");
+      if (tdSig !== this.lastSharedTimerDone) {
+        this.lastSharedTimerDone = tdSig;
+        setShared(TIMER_DONE_KEY, tdArr);
+      }
+    }
+
     // Per-pane read preservation for split tabs:
     // Track agents that enter "done" while unfocused; if Herdr clears them to "idle"
     // while they are STILL unfocused (e.g. clicking a sibling pane in the same split tab),
     // promote them to unread so only the actually focused pane becomes read.
     let unreadDirty = false;
     for (const a of list) {
+      if (timerWaitingSet.has(a.address)) continue;
       if (a.status === "done" && !a.focused) {
         this.unseenDone.add(a.address);
       } else if (a.status === "working" || a.status === "blocked") {
@@ -547,10 +692,10 @@ export default class MyAgents extends View {
     }
     if (unreadDirty) setShared(UNREAD_KEY, [...unreadSet]);
 
-    this.listed = new Map(list.map((a) => [a.address, this.effectiveStatus(a, unreadSet)]));
+    this.listed = new Map(list.map((a) => [a.address, this.effectiveStatus(a, unreadSet, timerWaitingSet)]));
 
     const now = Date.now();
-    this.track(list, now);
+    this.track(list, now, unreadSet, timerWaitingSet);
 
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
@@ -566,7 +711,7 @@ export default class MyAgents extends View {
     const urgency = new Map(
       list.map((a) => [
         a.address,
-        Math.max(this.rank(a, unreadSet), ...this.tree(all, a.address).map((s) => kidRank(s.t))),
+        Math.max(this.rank(a, unreadSet, timerWaitingSet), ...this.tree(all, a.address).map((s) => kidRank(s.t))),
       ]),
     );
     const rankOf = (a) => urgency.get(a.address);
@@ -635,9 +780,12 @@ export default class MyAgents extends View {
       const pic = icon(a.program, 15, t.foreground);
       const more = detail.get(a.address);
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
-      const isWaiting = waitingSet.has(a.address);
-      const isUnread = unreadSet.has(a.address);
-      const effStatus = this.effectiveStatus(a, unreadSet);
+      const isManualWaiting = waitingSet.has(a.address);
+      const isAutoTimerWait = timerWaitingSet.has(a.address);
+      const isWaiting = isManualWaiting || isAutoTimerWait;
+      const isUnread = unreadSet.has(a.address) || (isAutoTimerWait && this.timerUnseenDone.has(a.address));
+      const effStatus = this.effectiveStatus(a, unreadSet, timerWaitingSet);
+      const statusAgent = effStatus === a.status ? a : { ...a, status: effStatus };
 
       const statusButton = h_flex()
         .id(`st-${a.address}`)
@@ -650,13 +798,19 @@ export default class MyAgents extends View {
         .justify_center()
         .cursor_pointer()
         .hover((el) => el.bg(t.hover))
-        .tooltip(isWaiting ? "Waiting for job (click to clear)" : "Click to mark waiting for job")
+        .tooltip(
+          isManualWaiting
+            ? "Waiting for job (click to clear)"
+            : isAutoTimerWait
+              ? "Background timer/task waiting (click to pin waiting mark)"
+              : "Click to mark waiting for job",
+        )
         .on_click((_e, cx) => {
           cx.stop_propagation();
           toggleInSharedSet(WAITING_KEY, a.address);
           cx.notify();
         })
-        .child(this.status(t, a, byPriority && !a.pinned, isWaiting, isUnread));
+        .child(this.status(t, statusAgent, byPriority && !a.pinned, isWaiting, isUnread));
 
       if (collapsed) {
         return h_flex()
@@ -691,7 +845,7 @@ export default class MyAgents extends View {
                 toggleInSharedSet(WAITING_KEY, a.address);
                 cx.notify();
               })
-              .child(this.status(t, a, true, isWaiting, isUnread)),
+              .child(this.status(t, statusAgent, true, isWaiting, isUnread)),
           );
       }
 
@@ -931,10 +1085,10 @@ export default class MyAgents extends View {
       const isFirst = gi === 0;
       const open = !this.folded.has(g.id);
       const top = g.members.reduce((m, a) => {
-        const s = this.effectiveStatus(a, unreadSet);
+        const s = this.effectiveStatus(a, unreadSet, timerWaitingSet);
         return (RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m;
       }, null);
-      const anyWaiting = g.members.some((a) => waitingSet.has(a.address));
+      const anyWaiting = g.members.some((a) => waitingSet.has(a.address) || timerWaitingSet.has(a.address));
       const spObj = g.spaceId ? spaceById.get(g.spaceId) : null;
       const hasFocused = g.members.some((a) => a.focused) || Boolean(spObj?.active && (g.pinnedTabs ?? []).some(({ tab }) => tab.active));
       const totalCount = g.members.length + (g.pinnedTabs?.length ?? 0);

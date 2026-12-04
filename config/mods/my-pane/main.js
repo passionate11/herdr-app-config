@@ -1,6 +1,10 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home } from "herdr";
+import { panes, props, run, theme, home, shared } from "herdr";
+
+const WAITING_COLOR = "#a855f7";
+const TIMER_WAITING_KEY = "my-agents.timer_waiting";
+const TIMER_DONE_KEY = "my-agents.timer_done";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -85,7 +89,11 @@ export default class MyPane extends View {
     const title = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
     const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal";
     const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
-    const st = p.status;
+    const rawSt = p.status;
+    const timerWaiting = new Set(Array.isArray(shared(TIMER_WAITING_KEY)) ? shared(TIMER_WAITING_KEY) : []);
+    const timerDone = new Set(Array.isArray(shared(TIMER_DONE_KEY)) ? shared(TIMER_DONE_KEY) : []);
+    const isTimerWait = rawSt === "working" && p.terminal && timerWaiting.has(p.terminal);
+    const st = isTimerWait ? (timerDone.has(p.terminal) ? "done" : "timer_waiting") : rawSt;
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
@@ -106,6 +114,7 @@ export default class MyPane extends View {
         .child(`Zoomed · ${all.filter(o => o.tab === p.tab).length} panes`)))
       .child(div().flex_1().truncate().text_color(t.dim).child(p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+      .when(st === "timer_waiting", el => el.child(div().size(7).flex_none().rounded(4).bg(WAITING_COLOR)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
       .when(this.hovered, el => el
