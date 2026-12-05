@@ -161,11 +161,12 @@ export default class MyPane extends View {
       .when(st === "timer_waiting", el => el.child(div().size(7).flex_none().rounded(4).bg(WAITING_COLOR)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
-      .when(Boolean(scrollBottomBtn), el => el.child(scrollBottomBtn))
       .when(this.hovered, el => el
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
         .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
-        .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane })));
+        .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane }))
+        .child(div().w(1).h(12).mx(2).flex_none().bg(t.dim).opacity(0.35)))
+      .when(Boolean(scrollBottomBtn), el => el.child(scrollBottomBtn));
   }
 }
