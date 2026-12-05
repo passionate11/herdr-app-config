@@ -4,17 +4,10 @@ import { spaces, panes, checking, run, openOverlay, closeOverlay, props, theme, 
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 const PINNED_TABS_KEY = "my-agents.pinned_tabs";
-const TIMER_WAITING_KEY = "my-agents.timer_waiting";
-const TIMER_DONE_KEY = "my-agents.timer_done";
-const WAITING_COLOR = "#a855f7";
-
-function readSharedSet(key) {
-  const raw = shared(key);
-  return new Set(Array.isArray(raw) ? raw : []);
-}
 
 function readPinnedTabs() {
-  return readSharedSet(PINNED_TABS_KEY);
+  const raw = shared(PINNED_TABS_KEY);
+  return new Set(Array.isArray(raw) ? raw : []);
 }
 
 function togglePinnedTab(tabId) {
@@ -246,23 +239,12 @@ export default class Tabs extends View {
     const activeInk = sheetColor ? inkOn(sheetColor) : (t.terminal_foreground || inkOn(t.background));
     const closeInk = mix(activeBg, activeInk, 0.65);
     const foot = side => svg(`mods/my-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(activeBg);
-    const timerWaitingSet = readSharedSet(TIMER_WAITING_KEY);
-    const timerDoneSet = readSharedSet(TIMER_DONE_KEY);
     const item = (c, i) => {
-      const tabPanes = allPanes.filter(p => p.tab === c.id);
-      const lead = tabPanes.find(p => p.program?.agent) ?? tabPanes[0];
+      const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
       const program = lead?.program;
       const name = label(c, lead);
       const ink = c.active ? activeInk : t.muted;
       const squeeze = c.active && narrowTab;
-      // Downgrade tab spinner when every working pane in this tab is actually idle-on-timer.
-      const workingPanes = tabPanes.filter(p => p.status === "working");
-      const allWorkingAreTimer =
-        c.status === "working" &&
-        workingPanes.length > 0 &&
-        workingPanes.every(p => p.terminal && timerWaitingSet.has(p.terminal));
-      const anyTimerDone = allWorkingAreTimer && workingPanes.some(p => p.terminal && timerDoneSet.has(p.terminal));
-      const tabStatus = allWorkingAreTimer ? (anyTimerDone ? "done" : "timer_waiting") : c.status;
       const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
         .when(c.active, el => el.bg(activeBg).font_medium()
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
@@ -288,9 +270,8 @@ export default class Tabs extends View {
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
         .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
-        .when(!squeeze && tabStatus === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(!squeeze && tabStatus === "timer_waiting", el => el.child(div().size(6).rounded(3).bg(WAITING_COLOR)))
-        .when(!squeeze && (tabStatus === "blocked" || tabStatus === "done"), el => el.child(div().size(6).rounded(3).bg(t[tabStatus])))
+        .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
