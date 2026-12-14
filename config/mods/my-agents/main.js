@@ -5,6 +5,7 @@
 // - Right-click context menu: job waiting, mark unread/read, rename agent, new Codex tab, pin/unpin
 // - Respects custom pane_name (pane.rename)
 
+import { readdir, readFile } from "fs/promises";
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import {
@@ -23,6 +24,8 @@ import {
   props,
   window,
   layout,
+  home,
+  watchFolder,
 } from "herdr";
 
 const WAITING_COLOR = "#a855f7";
@@ -170,7 +173,67 @@ export default class MyAgents extends View {
     this.migratingPins = new Set();
     this.lastFocusedPane = null;
     this.unseenDone = new Set();
+    this.prevRawStatus = new Map();
+    this.prevMainBusy = new Map();
+    this.liveStates = new Map();
+    try {
+      const savedAck = JSON.parse(localStorage.getItem("bg_reply_ack") ?? "{}");
+      this.bgReplyAck = savedAck && typeof savedAck === "object" && !Array.isArray(savedAck) ? savedAck : {};
+    } catch {
+      this.bgReplyAck = {};
+    }
+    this.liveStateDir = `${home()}/.gemini/antigravity-cli/live-state`;
+    cx.spawn(async (cx) => {
+      await this.reloadLiveStates();
+      cx.notify();
+      for (;;) {
+        try {
+          await watchFolder(this.liveStateDir);
+        } catch {
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+        await this.reloadLiveStates();
+        cx.notify();
+      }
+    });
     cx.timer.every(30000, (cx) => cx.notify());
+  }
+
+  async reloadLiveStates() {
+    try {
+      const files = await readdir(this.liveStateDir);
+      const next = new Map();
+      for (const f of files) {
+        if (!f.endsWith(".json")) continue;
+        try {
+          const raw = await readFile(`${this.liveStateDir}/${f}`, "utf8");
+          const data = JSON.parse(raw);
+          if (data && typeof data === "object") {
+            const tid = String(data.terminal || f.slice(0, -5));
+            if (tid) next.set(tid, data);
+          }
+        } catch {}
+      }
+      this.liveStates = next;
+    } catch {}
+  }
+
+  isBgConfirmBlocked(a) {
+    if (!a || a.status !== "working" || !a.address) return false;
+    const live = this.liveStates?.get(a.address);
+    return Boolean(live && live.confirm_pending);
+  }
+
+  isBgReplyUnread(a) {
+    if (!a || a.status !== "working" || !a.address) return false;
+    const live = this.liveStates?.get(a.address);
+    if (!live || live.confirm_pending) return false;
+    const st = String(live.agent_state ?? "").trim().toLowerCase();
+    const mainIdle = st === "" || st === "idle";
+    const taskCount = Number(live.task_count || 0);
+    const doneTs = Number(live.last_reply_done_ts || 0);
+    const ackTs = Number(this.bgReplyAck?.[a.address] || 0);
+    return mainIdle && taskCount > 0 && doneTs > 0 && doneTs > ackTs;
   }
 
   toggleFold(id, cx) {
@@ -221,7 +284,8 @@ export default class MyAgents extends View {
   }
 
   effectiveStatus(a, unreadSet) {
-    if (a.status === "idle" && unreadSet.has(a.address)) return "done";
+    if (a.status === "blocked" || this.isBgConfirmBlocked(a)) return "blocked";
+    if (unreadSet.has(a.address) || this.isBgReplyUnread(a)) return "done";
     return a.status;
   }
 
@@ -304,7 +368,18 @@ export default class MyAgents extends View {
         "rename",
         "Rename agent",
         svg("mods/workspace-chrome/square-pen.svg").size(13).text_color(t.muted),
-        () => run("pane.rename", { pane: info.pane }),
+        () =>
+          openOverlay({
+            mod: "my-prompt",
+            kind: "dialog",
+            width: 380,
+            props: {
+              title: "Rename agent",
+              value: info.pane_name ?? "",
+              hint: "Leave empty to clear",
+              command: { name: "pane.rename", args: { pane: info.pane } },
+            },
+          }),
       ),
     ];
 
@@ -415,7 +490,9 @@ export default class MyAgents extends View {
   // 5. idle + job-waiting => purple filled circle
   // 6. idle => hollow ring
   status(t, a, compact = false, isWaiting = false, isUnread = false) {
-    const st = a.status === "idle" && isUnread ? "done" : a.status;
+    let st = a.status;
+    if (a.status === "blocked" || this.isBgConfirmBlocked(a)) st = "blocked";
+    else if (isUnread || this.isBgReplyUnread(a)) st = "done";
     if (st === "blocked" && compact) {
       return div()
         .size(14)
@@ -453,17 +530,29 @@ export default class MyAgents extends View {
         .bg(t.done ?? t.accent);
     }
     if (st === "working" && isWaiting) {
-      // Working orange center with purple outer ring
+      // Blue working spinner orbiting around purple job-waiting core dot
       return div()
+        .relative()
         .size(14)
         .flex_none()
-        .rounded(7)
-        .border(2)
-        .border_color(WAITING_COLOR)
         .flex()
         .items_center()
         .justify_center()
-        .child(div().size(6).rounded(3).bg(t.working));
+        .child(
+          svg("mods/workspace-chrome/spinner.svg")
+            .size(14)
+            .text_color(t.working)
+            .spin(900),
+        )
+        .child(
+          div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(5).rounded(3).bg(WAITING_COLOR)),
+        );
     }
     if (st === "working") {
       return svg("mods/workspace-chrome/spinner.svg")
@@ -519,17 +608,44 @@ export default class MyAgents extends View {
       this.lastFocusedPane = focusedPane;
     }
 
-    // Per-pane read preservation for split tabs:
-    // Track agents that enter "done" while unfocused; if Herdr clears them to "idle"
-    // while they are STILL unfocused (e.g. clicking a sibling pane in the same split tab),
-    // promote them to unread so only the actually focused pane becomes read.
+    // Per-pane read preservation for split tabs + ack background-task reply completions on active focus
     let unreadDirty = false;
+    let ackDirty = false;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const winActive = window()?.active ?? true;
     for (const a of list) {
+      const live = this.liveStates?.get(a.address);
+      const doneTs = Number(live?.last_reply_done_ts || 0);
+      if (doneTs > 0) {
+        const curAck = Number(this.bgReplyAck[a.address] || 0);
+        if (a.focused && winActive && doneTs > curAck) {
+          this.bgReplyAck[a.address] = doneTs;
+          ackDirty = true;
+        } else if (a.status !== "working" && doneTs > curAck) {
+          this.bgReplyAck[a.address] = doneTs;
+          ackDirty = true;
+        } else if (curAck === 0 && nowSec - doneTs > 120) {
+          this.bgReplyAck[a.address] = doneTs;
+          ackDirty = true;
+        }
+      }
+
+      const prevRaw = this.prevRawStatus.get(a.address);
+      const mainSt = String(live?.agent_state ?? "").trim().toLowerCase();
+      const mainBusy = mainSt !== "" && mainSt !== "idle";
+      const prevBusy = this.prevMainBusy.get(a.address) ?? false;
+      const startedNewTurn =
+        (prevRaw !== undefined && prevRaw !== "working" && a.status === "working") ||
+        (prevRaw !== undefined && prevRaw !== "blocked" && a.status === "blocked") ||
+        (!prevBusy && mainBusy);
+      this.prevRawStatus.set(a.address, a.status);
+      this.prevMainBusy.set(a.address, mainBusy);
+
       if (a.status === "done" && !a.focused) {
         this.unseenDone.add(a.address);
       } else if (a.status === "working" || a.status === "blocked") {
         this.unseenDone.delete(a.address);
-        if (unreadSet.has(a.address)) {
+        if (startedNewTurn && unreadSet.has(a.address)) {
           unreadSet.delete(a.address);
           unreadDirty = true;
         }
@@ -546,6 +662,11 @@ export default class MyAgents extends View {
       }
     }
     if (unreadDirty) setShared(UNREAD_KEY, [...unreadSet]);
+    if (ackDirty) {
+      try {
+        localStorage.setItem("bg_reply_ack", JSON.stringify(this.bgReplyAck));
+      } catch {}
+    }
 
     this.listed = new Map(list.map((a) => [a.address, this.effectiveStatus(a, unreadSet)]));
 

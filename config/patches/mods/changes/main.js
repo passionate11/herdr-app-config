@@ -300,7 +300,7 @@ export default class Changes extends View {
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const bare = props()?.bare === true;
     return v_flex().id("changes").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
-      .when(!bare, el => el.rounded(10).bg(t.surface).border_1().border_color(t.border))
+      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }

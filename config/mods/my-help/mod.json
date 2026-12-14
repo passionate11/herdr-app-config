@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "title": "Keybinds",
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 560, "height": 0.78 },
+  "cloned_from": { "name": "help", "version": "0.1.21" }
+}
