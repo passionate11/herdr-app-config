@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Export local Herdr App customizations from ~/.config/herdr-app into this repo.
-# Excludes machine-local runtime files (sockets, view/window state, telemetry, tab/pane IDs).
+# Excludes machine-local runtime files (sockets, view/window state, telemetry, tab/pane IDs)
+# and avoids snapshotting built-in upstream mods (readability fixes are applied in-place by apply.sh).
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
@@ -14,7 +15,7 @@ if [[ ! -d "$SRC" ]]; then
 fi
 
 rm -rf "$DST"
-mkdir -p "$DST/layouts" "$DST/themes" "$DST/mods" "$DST/patches"
+mkdir -p "$DST/layouts" "$DST/themes" "$DST/mods"
 
 # 1. Core settings & keybindings
 for f in settings.json keys.json; do
@@ -53,23 +54,6 @@ for d in "$SRC"/mods/my-*; do
     --exclude='jsconfig.json' \
     --exclude='.DS_Store' \
     "$d/" "$DST/mods/$name/"
-done
-
-# 5. Built-in UI patches (mixed light sidebar + dark terminal readability fixes)
-PATCH_FILES=(
-  "mods/prompt/main.js"
-  "mods/picker/main.js"
-  "mods/help/main.js"
-  "mods/files/main.js"
-  "mods/changes/main.js"
-  "frame/palette/main.js"
-)
-
-for rel in "${PATCH_FILES[@]}"; do
-  if [[ -f "$SRC/$rel" ]]; then
-    mkdir -p "$DST/patches/$(dirname "$rel")"
-    cp "$SRC/$rel" "$DST/patches/$rel"
-  fi
 done
 
 echo "Exported Herdr App config from $SRC -> $DST"
