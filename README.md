@@ -9,6 +9,7 @@ Herdr App 自定义配置仓库（适配 **Herdr App 0.1.21**，含布局、混�
 - `config/themes/`：自定义主题（默认主力为暖米纸浅侧栏 + 深色 Mocha 终端 `catppuccin-soft-sidebar.json`，另附多套 Catppuccin / Nord / Rosé Pine 备选）
 - `config/mods/my-agents/`：
   - 按 Space 彩色分区分组、分屏 `[` 括号 / 单 Tab `·` 对齐、同名分屏 `#2/#3` 去重与 Tab 分隔线
+  - 休眠保留（`zz`）：退出 Agent 省内存但未关闭 Tab/Pane 时，保留在原 Space 分组框内（顶部显示 `活跃 · 休眠 zz`，Space 右上角显示 `活跃/总数`），支持右键一键 `Resume`（自动识别原会话 ID）或 `Hide from agents`
   - 点击状态圆点可切换「紫色等待标记（Job Waiting）」；运行中与等待可叠加显示（蓝色转圈 + 紫色内核点）
   - 支持右键菜单（标记未读/已读、等待标记、重命名 Agent、新建 `agy` Tab、置顶）与分屏独立未读保留
   - 可选兼容 `~/.gemini/antigravity-cli/live-state`（未配置时自动静默跳过，不影响正常使用）

@@ -1,8 +1,9 @@
 // Customized Agents sidebar ported from herdr-custom:
 // - Grouped by space by default, with persisted fold state
 // - Split-tab compact subgroups + subtle cards + left focus accent
+// - Keeps exited/sleeping agents visible in their space until the pane is closed (for RAM-saving + later resume)
 // - Click status circle to toggle Job Waiting mark (purple ring when working, purple dot when idle)
-// - Right-click context menu: job waiting, mark unread/read, rename agent, new Codex tab, pin/unpin
+// - Right-click context menu: resume sleeping agent, job waiting, mark unread/read, rename, new agy tab, pin/hide
 // - Respects custom pane_name (pane.rename)
 
 import { readdir, readFile } from "fs/promises";
@@ -15,6 +16,7 @@ import {
   focused,
   spaces,
   run,
+  hc,
   theme,
   shared,
   setShared,
@@ -32,6 +34,18 @@ const WAITING_COLOR = "#a855f7";
 const WAITING_KEY = "my-agents.waiting";
 const UNREAD_KEY = "my-agents.unread";
 const PINNED_TABS_KEY = "my-agents.pinned_tabs";
+const DISMISSED_SLEEPING_KEY = "my-agents.dismissed_sleeping";
+
+const AGENT_ICON_FALLBACK = {
+  antigravity: { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+  agy: { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+  codex: { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false },
+  claude: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false },
+  "claude-code": { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false },
+  gemini: { key: "gemini", name: "Gemini", icon: "icons/gemini.svg", tint: false },
+  opencode: { key: "opencode", name: "OpenCode", icon: "icons/opencode.svg", tint: false },
+  pi: { key: "pi", name: "Pi", icon: "icons/pi.svg", tint: false },
+};
 
 function withAlpha(color, alphaHex) {
   if (typeof color === "string" && color.startsWith("#") && color.length >= 7) {
@@ -59,6 +73,69 @@ function removeFromSharedSet(key, value) {
   s.delete(value);
   setShared(key, [...s]);
   return true;
+}
+
+function addToSharedSet(key, value) {
+  const s = readSet(key);
+  if (s.has(value)) return false;
+  s.add(value);
+  setShared(key, [...s]);
+  return true;
+}
+
+function extractResumeCommand(text, agentKey, fallbackConvId) {
+  const raw = String(text ?? "");
+  // Avoid typing into interactive TUI prompts (e.g. startup "Trust hooks" dialogs)
+  const tailLines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-6);
+  const tailJoined = tailLines.join("\n");
+  if (/enter confirm\s*·\s*esc skip|Review hooks|Trust all and continue/i.test(tailJoined)) {
+    return { cmd: null, reason: "dialog" };
+  }
+  const patterns = [
+    /agy\s+--conversation=[0-9a-f-]{8,}/gi,
+    /agy\s+-r\s+[0-9a-f-]{8,}/gi,
+    /codex\s+resume\s+[0-9a-f-]{8,}/gi,
+    /claude\s+--resume\s+[0-9a-f-]{8,}/gi,
+  ];
+  let bestCmd = null;
+  let bestIdx = -1;
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index >= bestIdx) {
+        bestIdx = m.index;
+        bestCmd = m[0].trim();
+      }
+    }
+  }
+  if (bestCmd) return { cmd: bestCmd, reason: "scrollback" };
+  const key = String(agentKey ?? "").toLowerCase();
+  if (fallbackConvId && (!key || key === "antigravity" || key === "agy")) {
+    return { cmd: `agy --conversation=${fallbackConvId}`, reason: "live-state" };
+  }
+  if (key === "antigravity" || key === "agy") return { cmd: "agy -c", reason: "fallback" };
+  if (key === "codex") return { cmd: "codex resume --last", reason: "fallback" };
+  if (key === "claude" || key === "claude-code") return { cmd: "claude -c", reason: "fallback" };
+  return { cmd: null, reason: "unknown" };
+}
+
+async function resumeSleepingAgent(info) {
+  run("pane.focus", { pane: info.pane });
+  try {
+    const liveList = agents();
+    if (liveList.some((a) => a.address === info.address)) return;
+    const allTerms = terminals();
+    const term = allTerms.find((t) => t.address === info.address);
+    if (term && term.state && term.state !== "live") return;
+    let out = "";
+    try {
+      const res = await hc(["read", info.address, "--lines", "40"]);
+      if (res?.code === 0) out = res.stdout ?? "";
+    } catch {}
+    const { cmd } = extractResumeCommand(out, info.agentKey, info.liveConvId);
+    if (!cmd) return;
+    await hc(["send", info.address, cmd]);
+  } catch {}
 }
 
 function find(node, id) {
@@ -116,7 +193,7 @@ function title(tab, l) {
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
 
-const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
+const RANK = { blocked: 4, done: 3, working: 2, idle: 1, sleeping: 0 };
 
 const kidStatus = (k, listed) => {
   if (listed.has(k.address)) return listed.get(k.address);
@@ -130,7 +207,7 @@ const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
 ];
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
-const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
+const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle", 0: "Sleeping" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
 
 function duration(ms) {
@@ -176,6 +253,12 @@ export default class MyAgents extends View {
     this.prevRawStatus = new Map();
     this.prevMainBusy = new Map();
     this.liveStates = new Map();
+    try {
+      const savedKnown = JSON.parse(localStorage.getItem("known_agents") ?? "{}");
+      this.knownAgents = savedKnown && typeof savedKnown === "object" && !Array.isArray(savedKnown) ? savedKnown : {};
+    } catch {
+      this.knownAgents = {};
+    }
     try {
       const savedAck = JSON.parse(localStorage.getItem("bg_reply_ack") ?? "{}");
       this.bgReplyAck = savedAck && typeof savedAck === "object" && !Array.isArray(savedAck) ? savedAck : {};
@@ -245,18 +328,93 @@ export default class MyAgents extends View {
     cx.notify();
   }
 
-  track(list, now) {
+  resolveSleepingProgram(pane, addr) {
+    const saved = this.knownAgents?.[addr]?.program;
+    if (saved?.icon) return saved;
+    const rawApp = String(pane?.app ?? this.knownAgents?.[addr]?.app ?? "").trim().toLowerCase();
+    if (rawApp) {
+      const menuAgents = shared("new-menu.agents");
+      if (menuAgents && typeof menuAgents === "object") {
+        for (const bucket of Object.values(menuAgents)) {
+          if (!Array.isArray(bucket)) continue;
+          const hit = bucket.find(
+            (x) =>
+              String(x?.key ?? "").toLowerCase() === rawApp ||
+              String(x?.name ?? "").toLowerCase() === rawApp ||
+              (rawApp === "claude-code" && String(x?.key ?? "").toLowerCase() === "claude"),
+          );
+          if (hit?.icon) {
+            return { key: hit.key, name: hit.name, icon: hit.icon, tint: Boolean(hit.tint) };
+          }
+        }
+      }
+      if (AGENT_ICON_FALLBACK[rawApp]) return AGENT_ICON_FALLBACK[rawApp];
+    }
+    if (this.liveStates?.has(addr)) return AGENT_ICON_FALLBACK.antigravity;
+    return { key: "agent", name: "Agent", icon: "mods/workspace-chrome/terminal.svg", tint: true };
+  }
+
+  syncKnownAgents(liveList, allPanes, dismissedSet, now) {
+    let knownDirty = false;
+    let dismissedDirty = false;
+    const activePaneTerms = new Set(allPanes.filter((p) => p.terminal).map((p) => p.terminal));
+    for (const a of liveList) {
+      if (dismissedSet.has(a.address)) {
+        dismissedSet.delete(a.address);
+        dismissedDirty = true;
+      }
+      const prog = {
+        key: a.program?.key ?? null,
+        name: a.program?.name ?? null,
+        icon: a.program?.icon ?? null,
+        tint: Boolean(a.program?.tint),
+      };
+      const prev = this.knownAgents[a.address];
+      if (
+        !prev ||
+        prev.program?.key !== prog.key ||
+        prev.program?.icon !== prog.icon ||
+        prev.program?.name !== prog.name ||
+        prev.app !== (a.app ?? null) ||
+        now - (prev.lastSeen ?? 0) > 3600000
+      ) {
+        this.knownAgents[a.address] = { program: prog, app: a.app ?? null, lastSeen: now };
+        knownDirty = true;
+      }
+    }
+    if (allPanes.length > 0) {
+      for (const addr of [...dismissedSet]) {
+        if (!activePaneTerms.has(addr)) {
+          dismissedSet.delete(addr);
+          dismissedDirty = true;
+        }
+      }
+      for (const [addr, info] of Object.entries(this.knownAgents)) {
+        if (!activePaneTerms.has(addr) && now - (info?.lastSeen ?? 0) > 30 * 86400000) {
+          delete this.knownAgents[addr];
+          knownDirty = true;
+        }
+      }
+    }
+    if (knownDirty) {
+      try {
+        localStorage.setItem("known_agents", JSON.stringify(this.knownAgents));
+      } catch {}
+    }
+    if (dismissedDirty) setShared(DISMISSED_SLEEPING_KEY, [...dismissedSet]);
+  }
+
+  track(liveList, keptAddresses, now) {
     let dirty = false;
-    for (const a of list) {
+    for (const a of liveList) {
       const s = a.status === "done" ? "idle" : a.status;
       if (this.changed[a.address]?.s === s) continue;
       this.changed[a.address] = { s, at: now };
       dirty = true;
     }
     if (!dirty) return;
-    const listed = new Set(list.map((a) => a.address));
     for (const [k, c] of Object.entries(this.changed)) {
-      if (!listed.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
+      if (!keptAddresses.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
     }
     localStorage.setItem("changed", JSON.stringify(this.changed));
   }
@@ -284,6 +442,7 @@ export default class MyAgents extends View {
   }
 
   effectiveStatus(a, unreadSet) {
+    if (a.sleeping || a.status === "sleeping") return "sleeping";
     if (a.status === "blocked" || this.isBgConfirmBlocked(a)) return "blocked";
     if (unreadSet.has(a.address) || this.isBgReplyUnread(a)) return "done";
     return a.status;
@@ -328,8 +487,6 @@ export default class MyAgents extends View {
   agentMenu(t) {
     const info = props().agentMenu;
     const overlay = props().overlay;
-    const waiting = readSet(WAITING_KEY).has(info.address);
-    const unread = readSet(UNREAD_KEY).has(info.address);
 
     const item = (id, label, iconEl, onClick) =>
       h_flex()
@@ -348,6 +505,80 @@ export default class MyAgents extends View {
         })
         .child(h_flex().w(14).flex_none().items_center().justify_center().child(iconEl))
         .child(div().flex_1().truncate().child(label));
+
+    if (info.sleeping) {
+      const resumeLabel = info.agentName && info.agentName !== "Agent" ? `Resume ${info.agentName}` : "Resume agent";
+      const sleepItems = [
+        item(
+          "resume",
+          resumeLabel,
+          div().size(8).rounded(4).bg(t.done ?? t.accent),
+          () => resumeSleepingAgent(info),
+        ),
+        item(
+          "rename",
+          "Rename agent",
+          svg("mods/workspace-chrome/square-pen.svg").size(13).text_color(t.muted),
+          () =>
+            openOverlay({
+              mod: "my-prompt",
+              kind: "dialog",
+              width: 380,
+              props: {
+                title: "Rename agent",
+                value: info.pane_name ?? "",
+                hint: "Leave empty to clear",
+                command: { name: "pane.rename", args: { pane: info.pane } },
+              },
+            }),
+        ),
+      ];
+      if (info.pane_name) {
+        sleepItems.push(
+          item(
+            "clear-name",
+            "Clear agent name",
+            svg("mods/workspace-chrome/x.svg").size(13).text_color(t.muted),
+            () => run("pane.rename", { pane: info.pane, name: "" }),
+          ),
+        );
+      }
+      sleepItems.push(
+        item(
+          "agy",
+          "New agy tab",
+          svg("mods/workspace-chrome/plus.svg").size(13).text_color(t.muted),
+          () =>
+            run("tab.new", {
+              space: info.space,
+              ...(info.cwd ? { folder: info.cwd } : {}),
+              argv: ["agy"],
+              focus: true,
+            }),
+        ),
+        item(
+          "hide",
+          "Hide from agents",
+          svg("mods/workspace-chrome/minus.svg").size(13).text_color(t.muted),
+          () => addToSharedSet(DISMISSED_SLEEPING_KEY, info.address),
+        ),
+        item(
+          "close",
+          "Close pane",
+          svg("mods/workspace-chrome/x.svg").size(13).text_color(t.blocked ?? t.muted),
+          () => run("pane.close", { pane: info.pane }),
+        ),
+      );
+      return v_flex()
+        .w_full()
+        .p(5)
+        .bg(t.popover)
+        .text_size(12.5)
+        .children(sleepItems);
+    }
+
+    const waiting = readSet(WAITING_KEY).has(info.address);
+    const unread = readSet(UNREAD_KEY).has(info.address);
 
     const waitingIcon = waiting
       ? div().size(8).rounded(4).border(1.5).border_color(WAITING_COLOR)
@@ -485,14 +716,41 @@ export default class MyAgents extends View {
   // Precedence matching herdr-custom:
   // 1. blocked
   // 2. done / manual unread
-  // 3. working + job-waiting => orange center inside purple outer ring
+  // 3. working + job-waiting => blue spinner orbiting purple dot
   // 4. working => spinner
   // 5. idle + job-waiting => purple filled circle
   // 6. idle => hollow ring
+  // 7. sleeping (exited agent, pane still open) => subtle "zz" badge
   status(t, a, compact = false, isWaiting = false, isUnread = false) {
-    let st = a.status;
-    if (a.status === "blocked" || this.isBgConfirmBlocked(a)) st = "blocked";
-    else if (isUnread || this.isBgReplyUnread(a)) st = "done";
+    let st = a.sleeping ? "sleeping" : a.status;
+    if (st !== "sleeping") {
+      if (a.status === "blocked" || this.isBgConfirmBlocked(a)) st = "blocked";
+      else if (isUnread || this.isBgReplyUnread(a)) st = "done";
+    }
+    if (st === "sleeping") {
+      if (compact) {
+        return div()
+          .size(6)
+          .mx(2)
+          .flex_none()
+          .rounded(3)
+          .border(1)
+          .border_color(withAlpha(t.dim, "88"));
+      }
+      return div()
+        .px(4)
+        .h(16)
+        .flex_none()
+        .rounded(4)
+        .bg(withAlpha(t.muted, "22"))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(9.5)
+        .font_medium()
+        .text_color(t.muted)
+        .child("zz");
+    }
     if (st === "blocked" && compact) {
       return div()
         .size(14)
@@ -587,17 +845,73 @@ export default class MyAgents extends View {
     const waitingSet = readSet(WAITING_KEY);
     const unreadSet = readSet(UNREAD_KEY);
     const pinnedTabIds = readSet(PINNED_TABS_KEY);
+    const dismissedSleeping = readSet(DISMISSED_SLEEPING_KEY);
 
-    let list = agents();
+    const liveList = agents();
     const all = terminals();
+    const allPanes = panes();
+    const allSpaces = spaces();
     this.migratePins(all);
+
+    const now = Date.now();
+    this.syncKnownAgents(liveList, allPanes, dismissedSleeping, now);
+
+    const liveAddrs = new Set(liveList.map((a) => a.address));
+    const tabMeta = new Map();
+    const spaceOrder = new Map();
+    allSpaces.forEach((sp, si) => {
+      spaceOrder.set(sp.id, si);
+      (sp.tabs ?? []).forEach((tb, ti) => {
+        tabMeta.set(tb.id, { space: sp, tab: tb, spaceOrder: si, tabOrder: ti });
+      });
+    });
+
+    const sleepingList = [];
+    allPanes.forEach((p, pi) => {
+      if (!p.terminal || liveAddrs.has(p.terminal) || dismissedSleeping.has(p.terminal)) return;
+      const wasAgent = Boolean(this.knownAgents[p.terminal] || p.app || this.changed[p.terminal]);
+      if (!wasAgent) return;
+      const meta = tabMeta.get(p.tab);
+      if (!meta) return;
+      sleepingList.push({
+        address: p.terminal,
+        pane: p.pane,
+        space: meta.space.id,
+        space_name: meta.space.name,
+        tab: p.tab,
+        tab_index: meta.tab.index,
+        tab_name: meta.tab.name,
+        status: "sleeping",
+        since: this.changed[p.terminal]?.at ?? this.knownAgents[p.terminal]?.lastSeen ?? null,
+        app: p.app ?? this.knownAgents[p.terminal]?.app ?? null,
+        program: this.resolveSleepingProgram(p, p.terminal),
+        title: p.title,
+        pane_name: p.name,
+        seq: 0,
+        pinned: false,
+        focused: p.focused,
+        sleeping: true,
+        _paneOrder: pi,
+      });
+    });
+
+    const paneOrder = new Map(allPanes.map((p, idx) => [p.pane, idx]));
+    let list = [...liveList, ...sleepingList].sort((x, y) => {
+      const sx = spaceOrder.get(x.space) ?? 9999;
+      const sy = spaceOrder.get(y.space) ?? 9999;
+      if (sx !== sy) return sx - sy;
+      const tx = tabMeta.get(x.tab)?.tabOrder ?? 9999;
+      const ty = tabMeta.get(y.tab)?.tabOrder ?? 9999;
+      if (tx !== ty) return tx - ty;
+      return (paneOrder.get(x.pane) ?? 9999) - (paneOrder.get(y.pane) ?? 9999);
+    });
 
     const foc = focused();
     const shown = foc?.agent;
     const focusedPane = foc?.pane ?? null;
     // Clear manual unread only when switching focus into that pane from another pane
     if (focusedPane && focusedPane !== this.lastFocusedPane) {
-      const focusedAgent = list.find((a) => a.pane === focusedPane);
+      const focusedAgent = liveList.find((a) => a.pane === focusedPane);
       if (focusedAgent) {
         this.unseenDone.delete(focusedAgent.address);
         if (unreadSet.has(focusedAgent.address)) {
@@ -613,7 +927,7 @@ export default class MyAgents extends View {
     let ackDirty = false;
     const nowSec = Math.floor(Date.now() / 1000);
     const winActive = window()?.active ?? true;
-    for (const a of list) {
+    for (const a of liveList) {
       const live = this.liveStates?.get(a.address);
       const doneTs = Number(live?.last_reply_done_ts || 0);
       if (doneTs > 0) {
@@ -670,10 +984,10 @@ export default class MyAgents extends View {
 
     this.listed = new Map(list.map((a) => [a.address, this.effectiveStatus(a, unreadSet)]));
 
-    const now = Date.now();
-    this.track(list, now);
+    const keptAddresses = new Set(list.map((a) => a.address));
+    this.track(liveList, keptAddresses, now);
 
-    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
+    const nested = new Set(collapsed ? [] : liveList.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
 
     const tabCounts = new Map();
@@ -687,7 +1001,9 @@ export default class MyAgents extends View {
     const urgency = new Map(
       list.map((a) => [
         a.address,
-        Math.max(this.rank(a, unreadSet), ...this.tree(all, a.address).map((s) => kidRank(s.t))),
+        a.sleeping
+          ? RANK.sleeping
+          : Math.max(this.rank(a, unreadSet), ...this.tree(all, a.address).map((s) => kidRank(s.t))),
       ]),
     );
     const rankOf = (a) => urgency.get(a.address);
@@ -698,12 +1014,11 @@ export default class MyAgents extends View {
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
-    setAgentOrder(list.map((a) => a.address));
+    setAgentOrder(list.filter((a) => !a.sleeping).map((a) => a.address));
 
-    const allPanes = panes();
     const paneById = new Map(allPanes.map((p) => [p.pane, p]));
     const leads = leadPanes(allPanes);
-    const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
+    const tabs = new Map(allSpaces.flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
 
     const labels = new Map(
       list.map((a) => {
@@ -713,7 +1028,7 @@ export default class MyAgents extends View {
         const many = tabCounts.get(a.tab) > 1;
         return [
           a.address,
-          tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : a.title || a.program?.name || "",
+          tab ? title(many ? { ...tab, named: false } : tab, many || a.sleeping ? a : leads.get(a.tab)) : a.title || a.program?.name || "",
         ];
       }),
     );
@@ -753,11 +1068,12 @@ export default class MyAgents extends View {
     };
 
     const row = (a, i, subs = [], inSplit = false, displayOverride = null) => {
-      const pic = icon(a.program, 15, t.foreground);
+      const isSleeping = Boolean(a.sleeping);
+      const pic = icon(a.program, 15, isSleeping ? t.dim : t.foreground);
       const more = detail.get(a.address);
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
-      const isWaiting = waitingSet.has(a.address);
-      const isUnread = unreadSet.has(a.address);
+      const isWaiting = !isSleeping && waitingSet.has(a.address);
+      const isUnread = !isSleeping && unreadSet.has(a.address);
       const effStatus = this.effectiveStatus(a, unreadSet);
 
       const statusButton = h_flex()
@@ -770,12 +1086,22 @@ export default class MyAgents extends View {
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover((el) => el.bg(t.hover))
-        .tooltip(isWaiting ? "Waiting for job (click to clear)" : "Click to mark waiting for job")
+        .when(!isSleeping, (el) => el.hover((s) => s.bg(t.hover)))
+        .tooltip(
+          isSleeping
+            ? "Sleeping (agent exited to save RAM) — click to focus, right-click to Resume or Hide"
+            : isWaiting
+              ? "Waiting for job (click to clear)"
+              : "Click to mark waiting for job",
+        )
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          toggleInSharedSet(WAITING_KEY, a.address);
-          cx.notify();
+          if (isSleeping) {
+            run("pane.focus", { pane: a.pane });
+          } else {
+            toggleInSharedSet(WAITING_KEY, a.address);
+            cx.notify();
+          }
         })
         .child(this.status(t, a, byPriority && !a.pinned, isWaiting, isUnread));
 
@@ -798,7 +1124,7 @@ export default class MyAgents extends View {
               .min_w(0)
               .whitespace_nowrap()
               .text_right()
-              .text_color(a.focused ? t.foreground : t.muted)
+              .text_color(a.focused ? t.foreground : isSleeping ? t.dim : t.muted)
               .child(String(i + 1)),
           )
           .child(
@@ -809,15 +1135,19 @@ export default class MyAgents extends View {
               .justify_center()
               .on_click((_e, cx) => {
                 cx.stop_propagation();
-                toggleInSharedSet(WAITING_KEY, a.address);
-                cx.notify();
+                if (isSleeping) {
+                  run("pane.focus", { pane: a.pane });
+                } else {
+                  toggleInSharedSet(WAITING_KEY, a.address);
+                  cx.notify();
+                }
               })
               .child(this.status(t, a, true, isWaiting, isUnread)),
           );
       }
 
       const when = this.since(a);
-      const idle = effStatus === "idle" && !a.focused && !isWaiting;
+      const idle = (effStatus === "idle" || effStatus === "sleeping") && !a.focused && !isWaiting;
       const isPinned = a.pinned;
       const pin = div()
         .id(`pin-${a.address}`)
@@ -869,7 +1199,7 @@ export default class MyAgents extends View {
             mod: "my-agents",
             kind: "popup",
             width: 224,
-            height: a.pane_name ? 228 : 196,
+            height: isSleeping ? (a.pane_name ? 198 : 168) : (a.pane_name ? 228 : 196),
             props: {
               agentMenu: {
                 address: a.address,
@@ -878,6 +1208,10 @@ export default class MyAgents extends View {
                 pinned: a.pinned,
                 pane_name: a.pane_name,
                 cwd: paneInfo?.cwd ?? null,
+                sleeping: isSleeping,
+                agentKey: a.program?.key ?? null,
+                agentName: a.program?.name ?? null,
+                liveConvId: this.liveStates?.get(a.address)?.conv_id ?? null,
               },
             },
           });
@@ -890,6 +1224,7 @@ export default class MyAgents extends View {
           el.child(
             div()
               .id(`agent-fold-${a.address}`)
+              .when(isSleeping, (el) => el.opacity(0.5))
               .when(subs.length > 0, (el) =>
                 el.on_click((_e, cx) => {
                   cx.stop_propagation();
@@ -912,11 +1247,15 @@ export default class MyAgents extends View {
                 .truncate()
                 .when(a.focused, (el) => el.font_medium())
                 .text_color(
-                  a.focused || !idle
-                    ? t.foreground
-                    : isSecondaryDup
-                      ? t.dim
-                      : t.foreground,
+                  isSleeping
+                    ? a.focused
+                      ? t.foreground
+                      : t.muted
+                    : a.focused || !idle
+                      ? t.foreground
+                      : isSecondaryDup
+                        ? t.dim
+                        : t.foreground,
                 )
                 .child(name),
             )
@@ -926,28 +1265,33 @@ export default class MyAgents extends View {
         )
         .when(Boolean(machine), (el) => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, (el) => el.child(fold(a, subs)))
-        .when(this.hovered === a.address, (el) => el.child(pin))
-        .when(this.hovered !== a.address && Boolean(when), (el) =>
-          el.child(div().flex_none().text_size(10.5).text_color(withAlpha(t.dim, "bb")).child(duration(now - when))),
+        .when(!isSleeping && this.hovered === a.address, (el) => el.child(pin))
+        .when((isSleeping || this.hovered !== a.address) && Boolean(when), (el) =>
+          el.child(
+            div()
+              .flex_none()
+              .text_size(10.5)
+              .text_color(withAlpha(t.muted, isSleeping ? "99" : "bb"))
+              .child(duration(now - when)),
+          ),
         )
         .child(statusButton);
     };
 
     const withKids = (a, i, inSplit = false, displayOverride = null) => {
-      const subs = collapsed ? [] : this.tree(all, a.address);
+      const subs = collapsed || a.sleeping ? [] : this.tree(all, a.address);
       const r = row(a, i, subs, inSplit, displayOverride);
       if (this.folded.has(a.address)) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
     };
 
-    const allSpaces = spaces();
     const spaceById = new Map(allSpaces.map((s) => [s.id, s]));
 
     // Build groups: Pinned agents, then spaces (grouped, including pinned shell tabs) or priority sections
     const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned, pinnedTabs: [] }] : [];
     if (byPriority) {
       for (const a of rest) {
-        const r = rankOf(a) || RANK.idle;
+        const r = rankOf(a) ?? RANK.idle;
         const id = `sec-${r}`;
         if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
         else {
@@ -1055,10 +1399,16 @@ export default class MyAgents extends View {
         const s = this.effectiveStatus(a, unreadSet);
         return (RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m;
       }, null);
-      const anyWaiting = g.members.some((a) => waitingSet.has(a.address));
+      const anyWaiting = g.members.some((a) => !a.sleeping && waitingSet.has(a.address));
       const spObj = g.spaceId ? spaceById.get(g.spaceId) : null;
       const hasFocused = g.members.some((a) => a.focused) || Boolean(spObj?.active && (g.pinnedTabs ?? []).some(({ tab }) => tab.active));
+      const liveMemberCount = g.members.filter((a) => !a.sleeping).length;
+      const sleepingMemberCount = g.members.filter((a) => a.sleeping).length;
       const totalCount = g.members.length + (g.pinnedTabs?.length ?? 0);
+      const countBadge =
+        !byPriority && g.spaceId && sleepingMemberCount > 0
+          ? `${liveMemberCount}/${totalCount}`
+          : String(totalCount);
       const groupColor = t[g.status] ?? SPACE_COLORS[gi % SPACE_COLORS.length];
       const headerBg = hasFocused
         ? withAlpha(groupColor, isLightChrome ? "55" : "42")
@@ -1096,7 +1446,7 @@ export default class MyAgents extends View {
         )
         .child(div().truncate().text_color(labelColor).child(g.label || "~"))
         .child(div().flex_1())
-        .when(!open && !byPriority && ((top && top !== "idle") || anyWaiting), (el) =>
+        .when(!open && !byPriority && ((top && top !== "idle" && top !== "sleeping") || anyWaiting), (el) =>
           el.child(this.status(t, { status: top || "idle" }, true, anyWaiting, false)),
         )
         .child(
@@ -1110,7 +1460,7 @@ export default class MyAgents extends View {
             .text_size(10.5)
             .font_medium()
             .text_color(t.muted)
-            .child(String(totalCount)),
+            .child(countBadge),
         );
 
       return [
@@ -1254,7 +1604,9 @@ export default class MyAgents extends View {
       ? list.flatMap((a, i) => withKids(a, i, false))
       : groups.flatMap((g, gi) => renderGroup(g, gi));
 
-    const blockedCount = list.filter((a) => a.status === "blocked").length;
+    const blockedCount = liveList.filter((a) => a.status === "blocked" || this.isBgConfirmBlocked(a)).length;
+    const liveTotal = list.filter((a) => !a.sleeping).length;
+    const sleepingTotal = list.filter((a) => a.sleeping).length;
 
     return v_flex()
       .size_full()
@@ -1279,7 +1631,12 @@ export default class MyAgents extends View {
                 .font_medium()
                 .text_color(t.dim)
                 .child("Agents")
-                .when(list.length > 0, (el) => el.child(div().opacity(0.8).child(String(list.length))))
+                .when(liveTotal > 0 || sleepingTotal > 0, (el) =>
+                  el.child(div().opacity(0.8).child(String(liveTotal))),
+                )
+                .when(sleepingTotal > 0, (el) =>
+                  el.child(div().opacity(0.6).child(`· ${sleepingTotal} zz`)),
+                )
                 .when(blockedCount > 0, (el) =>
                   el.child(
                     div()
